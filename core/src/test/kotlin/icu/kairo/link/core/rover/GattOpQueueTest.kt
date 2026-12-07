@@ -49,4 +49,16 @@ class GattOpQueueTest {
         assertEquals(0, q.size)
         assertNull(q.poll())
     }
+
+    @Test fun stop_discards_queued_drives() {
+        // A DRIVE still queued when STOP arrives is stale: sent after STOP it would restart the rover.
+        val q = GattOpQueue()
+        val light = write(RoverUuids.LIGHT, 1)
+        q.add(write(RoverUuids.DRIVE, 1)); q.add(light)
+        val stop = write(RoverUuids.STOP, 1)
+        q.add(stop)
+        assertSame(stop, q.poll())
+        assertSame(light, q.poll())
+        assertNull(q.poll())
+    }
 }
