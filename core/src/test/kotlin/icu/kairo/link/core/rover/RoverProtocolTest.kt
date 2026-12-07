@@ -50,4 +50,20 @@ class RoverProtocolTest {
         assertNull(RoverProtocol.liveViewUrl(noWifi, hex("a56c9d776fff19a34811a0ff0ba7d22b")))
         assertNull(RoverProtocol.liveViewUrl(s, ByteArray(0)))
     }
+
+    @Test fun light_matches_vectors() {
+        assertEquals("07000000643715a340de021d7a", RoverProtocol.light(sessionKey, 7, 100).hex())
+        assertEquals("080000000020505cc08ce92104", RoverProtocol.light(sessionKey, 8, 0).hex())
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun light_rejects_out_of_range() {
+        RoverProtocol.light(sessionKey, 1, 101)
+    }
+
+    @Test fun status_parses_light_flag() {
+        val lit = RoverStatus.parse(statusBytes.copyOf().also { it[1] = 0x33 })!!
+        assertTrue(lit.lightOn && lit.authenticated && lit.motorsCommissioned && lit.driving)
+        assertTrue(!RoverStatus.parse(statusBytes)!!.lightOn)
+    }
 }
