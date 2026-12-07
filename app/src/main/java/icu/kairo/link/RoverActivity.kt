@@ -6,12 +6,18 @@ import android.app.Activity
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
@@ -26,13 +32,20 @@ import icu.kairo.link.core.PairingCode
 import icu.kairo.link.core.rover.MjpegReader
 import icu.kairo.link.core.rover.RoverStatus
 import icu.kairo.link.core.rover.StopReason
+import icu.kairo.link.record.CameraFeed
+import icu.kairo.link.record.GlCompositor
+import icu.kairo.link.record.StackRecorder
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.math.roundToInt
 
 /**
  * Drives Kairo's rover by hand: hold the pad to move, lift to stop, big STOP.
- * Visible-screen only. Leaving, backgrounding or losing focus stops the rover.
+ * Visible-screen only. Leaving, backgrounding or losing focus stops the rover,
+ * and stops and saves any recording.
+ *
+ * Top half: the S22+ back camera, with a record button that saves the phone camera
+ * stacked over the rover's own view. Bottom half: rover view, light, pad, STOP.
  */
 class RoverActivity : Activity(), RoverEngine.Listener {
     private lateinit var prefs: Prefs
@@ -43,8 +56,24 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     private lateinit var codeInput: EditText
     private lateinit var video: ImageView
     private lateinit var speed: SeekBar
+    private lateinit var viewfinder: TextureView
+    private lateinit var notice: TextView
+    private lateinit var recordButton: TextView
+    private lateinit var lightButton: Button
     @Volatile private var streamUrl: String? = null
     private var streamThread: Thread? = null
+
+    @Volatile private var compositor: GlCompositor? = null
+    private var camera: CameraFeed? = null
+    private var viewSurface: Surface? = null
+    private var recorder: StackRecorder? = null
+    private var recordStartedAt = 0L
+    private var resumed = false
+    private var askedMedia = false
+    private var micNoticeShown = false
+    private var lightSupported = false
+    private var lastStatus: RoverStatus? = null
+    private val ui = Handler(Looper.getMainLooper())
 
     private val bg = Color.rgb(12, 14, 20)
     private val fg = Color.rgb(226, 232, 240)
@@ -59,7 +88,9 @@ class RoverActivity : Activity(), RoverEngine.Listener {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         connectIfReady()
+        startCamera()
     }
 
     override fun onPause() {
@@ -69,6 +100,8 @@ class RoverActivity : Activity(), RoverEngine.Listener {
         engine?.close()
         engine = null
         stopStream()
+        resumed = false
+        stopCamera() // also stops and saves any recording
         super.onPause()
     }
 
@@ -82,23 +115,33 @@ class RoverActivity : Activity(), RoverEngine.Listener {
         engine?.close()
         engine = null
         stopStream()
+        stopCamera()
         super.onDestroy()
     }
+
+    private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
     private fun connectIfReady() {
         val code = prefs.roverCode
         codeBox.visibility = if (code == null) View.VISIBLE else View.GONE
         if (code == null) return showState("Enter the rover's pairing code")
-        val needed = arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (needed.isNotEmpty()) return requestPermissions(needed.toTypedArray(), 2)
+        // Camera and mic are asked once, together with Bluetooth and before the rover connects:
+        // a permission dialog pauses this screen, and pausing drops the rover.
+        val bluetooth = listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        val media = if (askedMedia) emptyList() else listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        val needed = (bluetooth + media).filterNot(::granted)
+        if (needed.isNotEmpty()) {
+            askedMedia = true
+            return requestPermissions(needed.toTypedArray(), 2)
+        }
         if (engine == null) engine = RoverEngine(this, code, this)
         engine?.connect()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) connectIfReady()
+        if (granted(Manifest.permission.BLUETOOTH_SCAN) && granted(Manifest.permission.BLUETOOTH_CONNECT)) connectIfReady()
         else showState("Bluetooth permission is needed to drive the rover")
+        startCamera()
     }
 
     // RoverEngine.Listener (called on the main thread)
@@ -111,6 +154,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     }
 
     override fun onStatus(status: RoverStatus) {
+        lastStatus = status
         val stop = if (status.stopReason == StopReason.NONE) "" else "stopped: ${status.stopReason.name.lowercase().replace('_', ' ')}"
         detail.text = buildString {
             append(if (status.driving) "driving" else "still")
@@ -121,6 +165,28 @@ class RoverActivity : Activity(), RoverEngine.Listener {
             append(if (status.wifi) " · Wi-Fi ${status.ipv4}" else " · no Wi-Fi")
             if (status.serverSession) append(" · Kairo online")
         }
+        updateLightButton()
+    }
+
+    override fun onLightSupported(supported: Boolean) {
+        lightSupported = supported
+        updateLightButton()
+    }
+
+    /** The button shows what the rover reports, never just what was last tapped. */
+    private fun updateLightButton() {
+        val s = lastStatus
+        val usable = lightSupported && s?.authenticated == true
+        lightButton.isEnabled = usable
+        lightButton.alpha = if (usable) 1f else 0.5f
+        lightButton.text = when {
+            !lightSupported && s != null -> "Update the rover to use the light"
+            s?.lightOn == true -> "💡 Light on"
+            else -> "Light off"
+        }
+        (lightButton.background as GradientDrawable).setColor(
+            if (s?.lightOn == true) Color.rgb(230, 190, 60) else Color.rgb(40, 46, 62))
+        lightButton.setTextColor(if (s?.lightOn == true) Color.BLACK else fg)
     }
 
     override fun onLiveView(url: String?) {
@@ -140,6 +206,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
                     while (streamUrl == url && !Thread.currentThread().isInterrupted) {
                         val jpeg = reader.next() ?: break
                         val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: continue
+                        compositor?.pushRoverFrame(bmp)
                         runOnUiThread { if (streamUrl == url) video.setImageBitmap(bmp) }
                     }
                 }
@@ -154,14 +221,121 @@ class RoverActivity : Activity(), RoverEngine.Listener {
         streamThread = null
     }
 
+    // Phone camera and recording
+
+    private fun startCamera() {
+        if (!resumed || compositor != null) return
+        val st = viewfinder.surfaceTexture ?: return // onSurfaceTextureAvailable calls back
+        if (!granted(Manifest.permission.CAMERA)) {
+            recordButton.visibility = View.GONE
+            return showNotice("Camera permission is off — driving still works")
+        }
+        val cam = CameraFeed(this)
+        if (!cam.available) {
+            cam.close()
+            recordButton.visibility = View.GONE
+            return showNotice("No back camera found")
+        }
+        val surface = Surface(st)
+        val comp = GlCompositor()
+        camera = cam; viewSurface = surface; compositor = comp
+        comp.setViewfinderSize(viewfinder.width, viewfinder.height)
+        comp.setCameraSize(cam.sensorSize.width, cam.sensorSize.height)
+        comp.start(surface) { cameraTexture ->
+            if (camera === cam) cam.open(cameraTexture) { err -> runOnUiThread { showNotice(err) } }
+        }
+        recordButton.visibility = View.VISIBLE
+        showNotice("")
+        updateRecordUi()
+    }
+
+    private fun stopCamera() {
+        recorder?.stop() // detaches from the compositor synchronously, then saves in the background
+        recorder = null
+        ui.removeCallbacks(recordTicker)
+        camera?.close(); camera = null
+        compositor?.release(); compositor = null
+        viewSurface?.release(); viewSurface = null
+        if (::recordButton.isInitialized) updateRecordUi()
+    }
+
+    private fun toggleRecording() {
+        val active = recorder
+        if (active?.recording == true) { active.stop(); recorder = null; updateRecordUi(); return }
+        val comp = compositor ?: return showNotice("Camera isn't ready yet")
+        val withAudio = granted(Manifest.permission.RECORD_AUDIO)
+        if (!withAudio && !micNoticeShown) { micNoticeShown = true; showNotice("Recording without sound (microphone permission is off)") }
+        val rec = StackRecorder(this, comp, withAudio)
+        rec.onFinished = { _, message -> showNotice(message); updateRecordUi() }
+        if (rec.start()) {
+            recorder = rec
+            recordStartedAt = SystemClock.elapsedRealtime()
+            ui.post(recordTicker)
+        }
+        updateRecordUi()
+    }
+
+    private val recordTicker = object : Runnable {
+        override fun run() {
+            updateRecordUi()
+            if (recorder?.recording == true) ui.postDelayed(this, 500)
+        }
+    }
+
+    private fun updateRecordUi() {
+        val on = recorder?.recording == true
+        recordButton.text = if (on) {
+            val s = (SystemClock.elapsedRealtime() - recordStartedAt) / 1000
+            "■ %d:%02d".format(s / 60, s % 60)
+        } else "● REC"
+        (recordButton.background as GradientDrawable).setColor(if (on) Color.rgb(200, 40, 40) else Color.argb(170, 0, 0, 0))
+    }
+
+    private fun showNotice(s: String) { if (::notice.isInitialized) notice.text = s }
+
     private fun showState(s: String) { if (::state.isInitialized) state.text = s }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(20), dp(16), dp(16)) }
-        root.addView(text("Kairo's rover", 24f, fg, bold = true))
-        state = text("", 15f, fg).also(root::addView)
-        detail = text("", 12f, dim, mono = true).also(root::addView)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // Top half: phone camera viewfinder, record button, notices.
+        val top = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        viewfinder = TextureView(this).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) = startCamera()
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) { compositor?.setViewfinderSize(w, h) }
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { stopCamera(); return true }
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+        top.addView(viewfinder, FrameLayout.LayoutParams(-1, -1))
+        notice = text("", 13f, Color.WHITE).apply {
+            setShadowLayer(4f, 0f, 0f, Color.BLACK); setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        top.addView(notice, FrameLayout.LayoutParams(-1, -2, Gravity.TOP or Gravity.START))
+        recordButton = TextView(this).apply {
+            text = "● REC"; textSize = 18f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER; setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = GradientDrawable().apply { cornerRadius = dp(24).toFloat(); setColor(Color.argb(170, 0, 0, 0)) }
+            visibility = View.GONE
+            setOnClickListener { toggleRecording() }
+        }
+        top.addView(recordButton, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0, 0, dp(12), dp(12))
+        })
+        root.addView(top)
+
+        // Bottom half: status, rover view + light, pad, speed, STOP.
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.15f)
+        }
+        state = text("", 14f, fg, bold = true).also(bottom::addView)
+        detail = text("", 11f, dim, mono = true).apply { maxLines = 2 }.also(bottom::addView)
 
         codeBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         codeInput = EditText(this).apply {
@@ -183,17 +357,30 @@ class RoverActivity : Activity(), RoverEngine.Listener {
                 }
             }
         })
-        root.addView(codeBox)
+        bottom.addView(codeBox)
 
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(96)).apply { topMargin = dp(6) }
+        }
         video = ImageView(this).apply {
             setBackgroundColor(Color.BLACK); scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(220)).apply { topMargin = dp(10) }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.42f)
         }
-        root.addView(video)
+        row.addView(video)
+        lightButton = Button(this).apply {
+            text = "Light off"; isAllCaps = false; textSize = 15f; isEnabled = false; alpha = 0.5f
+            background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.rgb(40, 46, 62)) }
+            setTextColor(fg)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f).apply { leftMargin = dp(10) }
+            setOnClickListener { engine?.setLight(lastStatus?.lightOn != true) }
+        }
+        row.addView(lightButton)
+        bottom.addView(row)
 
         val pad = FrameLayout(this).apply {
             background = GradientDrawable().apply { setColor(Color.rgb(28, 32, 44)); cornerRadius = dp(18).toFloat() }
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(12) }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) }
             addView(text("Hold to drive · lift to stop", 13f, dim).apply { gravity = Gravity.CENTER }, FrameLayout.LayoutParams(-1, -1))
         }
         pad.setOnTouchListener { v, e ->
@@ -210,14 +397,19 @@ class RoverActivity : Activity(), RoverEngine.Listener {
             }
             true
         }
-        root.addView(pad)
+        bottom.addView(pad)
 
-        root.addView(text("Speed", 12f, dim, bold = true).apply { setPadding(0, dp(10), 0, 0) })
-        speed = SeekBar(this).apply { max = 90; progress = 40 } // 10..100 %
-        root.addView(speed)
-
-        root.addView(TextView(this).apply {
-            text = "Change pairing code"; textSize = 13f; setTextColor(dim); setPadding(0, dp(8), 0, 0)
+        val speedRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(6), 0, 0)
+        }
+        speedRow.addView(text("Speed", 12f, dim, bold = true))
+        speed = SeekBar(this).apply {
+            max = 90; progress = 40 // 10..100 %
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        speedRow.addView(speed)
+        speedRow.addView(TextView(this).apply {
+            text = "Change code"; textSize = 12f; setTextColor(dim)
             setOnClickListener {
                 engine?.stop(); engine?.close(); engine = null
                 stopStream()
@@ -227,13 +419,15 @@ class RoverActivity : Activity(), RoverEngine.Listener {
                 showState("Enter the rover's pairing code")
             }
         })
+        bottom.addView(speedRow)
 
-        root.addView(Button(this).apply {
+        bottom.addView(Button(this).apply {
             text = "STOP"; textSize = 26f; setTextColor(Color.WHITE); isAllCaps = false
             background = GradientDrawable().apply { setColor(Color.rgb(200, 40, 40)); cornerRadius = dp(14).toFloat() }
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(84)).apply { topMargin = dp(10) }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(84)).apply { topMargin = dp(8) }
             setOnClickListener { engine?.stop() }
         })
+        root.addView(bottom)
 
         setContentView(root.apply { setBackgroundColor(bg) })
     }
