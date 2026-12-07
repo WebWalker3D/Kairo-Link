@@ -19,20 +19,21 @@ import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
 import icu.kairo.link.core.rover.DriveLoop
+import icu.kairo.link.core.rover.GattOp
+import icu.kairo.link.core.rover.GattOpQueue
 import icu.kairo.link.core.rover.RoverAuth
 import icu.kairo.link.core.rover.RoverProtocol
 import icu.kairo.link.core.rover.RoverStatus
 import icu.kairo.link.core.rover.RoverUuids
 import icu.kairo.link.core.rover.RoverWrite
 import java.security.SecureRandom
-import java.util.ArrayDeque
 import java.util.UUID
 
 /**
  * BLE central for the rover's GATT service, independent of the Link tether.
  * Lives only while the Rover screen is visible; never drives from the background.
- * One GATT operation in flight at a time; a newer DRIVE replaces a queued one,
- * a STOP is never dropped.
+ * One GATT operation in flight at a time (GattOpQueue): STOP jumps the queue and is never
+ * dropped; a newer DRIVE replaces a queued one.
  */
 @SuppressLint("MissingPermission") // RoverActivity grants BLUETOOTH_SCAN/CONNECT before connect()
 class RoverEngine(context: Context, code: String, private val listener: Listener) {
@@ -41,6 +42,8 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
         fun onStatus(status: RoverStatus)
         fun onLiveView(url: String?)
         fun onRejected()
+        /** Whether this rover's firmware has the LIGHT characteristic (build 2+). */
+        fun onLightSupported(supported: Boolean) {}
     }
 
     private val app = context.applicationContext
@@ -57,13 +60,9 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
     private var lastStatus: RoverStatus? = null
     private var liveToken = ByteArray(0)
     private var lockedUntil = 0L
+    private var lightSeq = 1L
 
-    private sealed interface Op {
-        data class Read(val uuid: UUID) : Op
-        data class Write(val uuid: UUID, val value: ByteArray, val noResponse: Boolean) : Op
-        object EnableStatus : Op
-    }
-    private val queue = ArrayDeque<Op>()
+    private val queue = GattOpQueue()
     private var busy = false
 
     private val ticker = object : Runnable {
@@ -71,7 +70,7 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
             loop?.tick()?.let { w ->
                 when (w) {
                     is RoverWrite.Drive -> enqueueDrive(w.payload)
-                    RoverWrite.Stop -> enqueue(Op.Write(RoverUuids.STOP, byteArrayOf(1), false))
+                    RoverWrite.Stop -> enqueue(GattOp.Write(RoverUuids.STOP, byteArrayOf(1), false))
                 }
             }
             if (!closed) main.postDelayed(this, 100)
@@ -124,7 +123,14 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
     /** STOP is honoured by the rover without authentication, so send it whenever connected. */
     fun stop() = main.post {
         loop?.release()
-        if (gatt != null) enqueue(Op.Write(RoverUuids.STOP, byteArrayOf(1), false))
+        if (gatt != null) enqueue(GattOp.Write(RoverUuids.STOP, byteArrayOf(1), false))
+    }
+
+    /** Authenticated LIGHT write (on = 100 % of the rover's ceiling); ignored before pairing or on old firmware. */
+    fun setLight(on: Boolean) = main.post {
+        val sk = sessionKey ?: return@post
+        if (gatt?.getService(RoverUuids.SERVICE)?.getCharacteristic(RoverUuids.LIGHT) == null) return@post
+        enqueue(GattOp.Write(RoverUuids.LIGHT, RoverProtocol.light(sk, lightSeq++, if (on) 100 else 0), false))
     }
 
     fun close() {
@@ -144,26 +150,23 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
         }
     }
 
-    private fun enqueue(op: Op) { queue.addLast(op); pump() }
+    private fun enqueue(op: GattOp) { queue.add(op); pump() }
 
-    private fun enqueueDrive(payload: ByteArray) {
-        queue.removeAll { it is Op.Write && it.uuid == RoverUuids.DRIVE }
-        enqueue(Op.Write(RoverUuids.DRIVE, payload, true))
-    }
+    private fun enqueueDrive(payload: ByteArray) = enqueue(GattOp.Write(RoverUuids.DRIVE, payload, true))
 
     private fun pump() {
         val g = gatt ?: return queue.clear()
         if (busy) return
-        val op = queue.pollFirst() ?: return
+        val op = queue.poll() ?: return
         val svc = g.getService(RoverUuids.SERVICE) ?: return
         busy = true
         val started = when (op) {
-            is Op.Read -> svc.getCharacteristic(op.uuid)?.let { g.readCharacteristic(it) } ?: false
-            is Op.Write -> svc.getCharacteristic(op.uuid)?.let {
+            is GattOp.Read -> svc.getCharacteristic(op.uuid)?.let { g.readCharacteristic(it) } ?: false
+            is GattOp.Write -> svc.getCharacteristic(op.uuid)?.let {
                 g.writeCharacteristic(it, op.value, if (op.noResponse) BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
             } ?: false
-            Op.EnableStatus -> svc.getCharacteristic(RoverUuids.STATUS)?.let { ch ->
+            GattOp.EnableStatus -> svc.getCharacteristic(RoverUuids.STATUS)?.let { ch ->
                 g.setCharacteristicNotification(ch, true)
                 ch.getDescriptor(CCCD)?.let {
                     g.writeDescriptor(it, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
@@ -199,7 +202,10 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             main.post {
             if (g.getService(RoverUuids.SERVICE) == null) { listener.onState("Not a Kairo rover"); g.disconnect() }
-            else { listener.onState("Pairing…"); enqueue(Op.Read(RoverUuids.AUTH)) }
+            else {
+                listener.onLightSupported(g.getService(RoverUuids.SERVICE)?.getCharacteristic(RoverUuids.LIGHT) != null)
+                listener.onState("Pairing…"); enqueue(GattOp.Read(RoverUuids.AUTH))
+            }
             }
         }
 
@@ -209,7 +215,7 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
 
         override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
             main.post {
-                if (ch.uuid == RoverUuids.AUTH) enqueue(Op.Read(RoverUuids.AUTH))
+                if (ch.uuid == RoverUuids.AUTH) enqueue(GattOp.Read(RoverUuids.AUTH))
                 opDone()
             }
         }
@@ -229,7 +235,7 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
                 nonceR = RoverAuth.nonceR(value)
                 val hello = runCatching { RoverAuth.clientHello(secret, value, nonceC) }.getOrNull()
                     ?: return run { listener.onState("Not a Kairo rover"); g.disconnect() }
-                enqueue(Op.Write(RoverUuids.AUTH, hello, false))
+                enqueue(GattOp.Write(RoverUuids.AUTH, hello, false))
             } else if (sessionKey == null) {
                 if (RoverAuth.isLockedOut(value)) {
                     // Too many recent failures on the rover: not a verdict on this code. One retry in a minute.
@@ -248,11 +254,12 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
                 }
                 val sk = RoverAuth.sessionKey(secret, nonceR, nonceC)
                 sessionKey = sk
+                lightSeq = 1L
                 loop = DriveLoop(sk)
                 listener.onState("Connected")
-                enqueue(Op.EnableStatus)
-                enqueue(Op.Read(RoverUuids.STATUS))
-                enqueue(Op.Read(RoverUuids.LIVEVIEW))
+                enqueue(GattOp.EnableStatus)
+                enqueue(GattOp.Read(RoverUuids.STATUS))
+                enqueue(GattOp.Read(RoverUuids.LIVEVIEW))
                 main.removeCallbacks(ticker)
                 main.post(ticker)
             }
