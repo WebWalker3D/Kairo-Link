@@ -38,6 +38,9 @@ class PilotRelay(private val svc: RoverLinkService, private val prefs: Prefs) {
     /** What Kairo is doing right now, for the drive screen. */
     var onActivity: (String?) -> Unit = {}
 
+    /** Kairo's current hold (left, right wheel %), or null when Kairo isn't moving; for the pad. */
+    var onHold: (Pair<Int, Int>?) -> Unit = {}
+
     fun onGrantChanged() = if (svc.grant.active) start() else stop()
 
     fun onMoveCut(cut: PilotArbiter.Cut) = finishMove(cut.status, cut.release?.ranMs ?: 0, null)
@@ -144,6 +147,7 @@ class PilotRelay(private val svc: RoverLinkService, private val prefs: Prefs) {
                 current = cmd
                 svc.engine?.hold(hold.left, hold.right)
                 onActivity("Kairo: ${describe(cmd)}")
+                onHold(hold.left to hold.right)
                 main.postDelayed(moveTicker, 100)
             }
             is PilotCommand.Look -> {
@@ -175,6 +179,7 @@ class PilotRelay(private val svc: RoverLinkService, private val prefs: Prefs) {
         val cmd = current ?: return
         current = null
         main.removeCallbacks(moveTicker)
+        onHold(null)
         onActivity(if (svc.grant.active) "Kairo is driving" else null)
         val c = client ?: return
         svc.frames.nextFrameAfter(SystemClock.elapsedRealtime() + 300, 2_500) { jpeg -> settle(c, cmd, status, ranMs, reason, jpeg) }

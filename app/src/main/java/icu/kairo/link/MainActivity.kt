@@ -37,6 +37,20 @@ class MainActivity : Activity() {
     private lateinit var toggle: Button
     private lateinit var batteryButton: Button
     private lateinit var status: TextView
+    private lateinit var kairoWindow: TextView
+    private lateinit var endWindow: Button
+    private lateinit var pilotHint: TextView
+    private var roverLink: RoverLinkService? = null
+    private var onLinkBound: ((RoverLinkService) -> Unit)? = null
+    private val roverConnection = object : android.content.ServiceConnection {
+        override fun onServiceConnected(name: android.content.ComponentName, binder: android.os.IBinder) {
+            val s = (binder as RoverLinkService.LocalBinder).service
+            roverLink = s
+            onLinkBound?.invoke(s); onLinkBound = null
+            render()
+        }
+        override fun onServiceDisconnected(name: android.content.ComponentName) { roverLink = null }
+    }
     private val idRelay = View.generateViewId()
     private val idBody = View.generateViewId()
     private val idAuto = View.generateViewId()
@@ -64,8 +78,38 @@ class MainActivity : Activity() {
         syncFromPrefs()
     }
 
-    override fun onResume() { super.onResume(); syncFromPrefs(); ui.post(tick) }
-    override fun onPause() { ui.removeCallbacks(tick); super.onPause() }
+    override fun onResume() {
+        super.onResume(); syncFromPrefs(); ui.post(tick)
+        bindService(Intent(this, RoverLinkService::class.java), roverConnection, 0) // only if it is running
+    }
+    override fun onPause() {
+        ui.removeCallbacks(tick)
+        unbindService(roverConnection); roverLink = null; onLinkBound = null
+        super.onPause()
+    }
+
+    /** Blaine gives Kairo the rover for a while: the link runs in the background until it ends. */
+    private fun giveKairoTheRover() {
+        val code = prefs.roverCode ?: return toast("Pair the rover on the drive screen first")
+        if (prefs.pilotToken == null) return toast("Set up the pilot credential first")
+        val bt = listOf(android.Manifest.permission.BLUETOOTH_SCAN, android.Manifest.permission.BLUETOOTH_CONNECT)
+        if (bt.any { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED })
+            return toast("Open the drive screen once to allow Bluetooth")
+        val minutes = intArrayOf(15, 30, 60)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Give Kairo the rover for")
+            .setItems(arrayOf("15 minutes", "30 minutes", "60 minutes")) { _, i ->
+                RoverLinkService.start(this)
+                val begin: (RoverLinkService) -> Unit = { s -> s.connect(code); s.startGrant(minutes[i]); render() }
+                roverLink?.let(begin) ?: run {
+                    onLinkBound = begin
+                    unbindService(roverConnection)
+                    bindService(Intent(this, RoverLinkService::class.java), roverConnection, BIND_AUTO_CREATE)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
 
     /** Debug builds only: `adb shell am start -n icu.kairo.link/.MainActivity --es role body --es code XXXX-... --ez start true`. */
     private fun applyDebugProvisioning(intent: Intent?) {
@@ -142,6 +186,14 @@ class MainActivity : Activity() {
 
         root.addView(label("Kairo's rover"))
         root.addView(button("Drive the rover") { startActivity(Intent(this, RoverActivity::class.java)) })
+        root.addView(button("Give Kairo the rover") { giveKairoTheRover() })
+        pilotHint = text("Set up the pilot credential first", 13f, dim).apply { setPadding(0, dp(4), 0, 0) }
+        root.addView(pilotHint)
+        kairoWindow = text("", 14f, accent, bold = true).apply { visibility = View.GONE; setPadding(0, dp(8), 0, 0) }
+        root.addView(kairoWindow)
+        endWindow = button("End now") { roverLink?.endGrant(icu.kairo.link.core.rover.GrantEnd.END_NOW); render() }
+            .apply { visibility = View.GONE }
+        root.addView(endWindow)
 
         root.addView(label("Status"))
         status = text("", 14f, fg, mono = true)
@@ -206,6 +258,14 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        if (::pilotHint.isInitialized) pilotHint.visibility = if (prefs.pilotToken == null) View.VISIBLE else View.GONE
+        if (::kairoWindow.isInitialized) {
+            val g = roverLink?.grant
+            val window = g?.active == true && g.mode == icu.kairo.link.core.rover.GrantMode.WINDOW
+            kairoWindow.visibility = if (window) View.VISIBLE else View.GONE
+            endWindow.visibility = kairoWindow.visibility
+            if (window) kairoWindow.text = "Kairo has the rover — ${((g?.secondsLeft ?: 0) + 59) / 60} min left"
+        }
         if (!::status.isInitialized) return
         toggle.text = if (prefs.enabled) "Stop" else "Start"
         batteryButton.visibility =

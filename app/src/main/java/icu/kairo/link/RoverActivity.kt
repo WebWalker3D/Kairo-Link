@@ -69,6 +69,13 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     private lateinit var notice: TextView
     private lateinit var recordButton: TextView
     private lateinit var lightButton: Button
+    private lateinit var kairoButton: Button
+    private lateinit var kairoBanner: TextView
+    private lateinit var pad: FrameLayout
+    private lateinit var kairoDot: View
+    private val holdSink: (Pair<Int, Int>?) -> Unit = { h -> runOnUiThread { showKairoHold(h) } }
+    private val grantSink: () -> Unit = { updateKairoUi() }
+    private val activitySink: (String?) -> Unit = { text -> runOnUiThread { showKairoActivity(text) } }
     private val frameSink: (Bitmap) -> Unit = { bmp ->
         compositor?.pushRoverFrame(bmp)
         runOnUiThread { if (resumed) video.setImageBitmap(bmp) }
@@ -79,6 +86,12 @@ class RoverActivity : Activity(), RoverEngine.Listener {
             link = s
             s.addListener(this@RoverActivity)
             s.frames.subscribe(frameSink)
+            s.grantListeners.add(grantSink)
+            s.relay.onActivity = activitySink
+            s.relay.onHold = holdSink
+            // Kairo may look through the phone only while Blaine has this screen open and its camera live.
+            s.relay.phoneCamera = { cb -> val c = compositor; if (c == null || !resumed) false else { c.captureCamera(cb); true } }
+            updateKairoUi()
             if (resumed) connectIfReady()
         }
         override fun onServiceDisconnected(name: ComponentName) { link = null }
@@ -134,6 +147,11 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     }
 
     private fun leaveScreen(s: RoverLinkService) {
+        s.grantListeners.remove(grantSink)
+        s.relay.onActivity = {}
+        s.relay.onHold = {}
+        showKairoHold(null)
+        s.relay.phoneCamera = null
         s.frames.unsubscribe(frameSink)
         s.removeListener(this)
         s.closeLinkIfIdle()
@@ -199,6 +217,52 @@ class RoverActivity : Activity(), RoverEngine.Listener {
             if (status.serverSession) append(" · Kairo online")
         }
         updateLightButton()
+    }
+
+    override fun onLink(connected: Boolean) = updateKairoUi()
+
+    /** The toggle and banner show the grant the service holds, never just what was tapped. */
+    private fun updateKairoUi() {
+        if (!::kairoButton.isInitialized) return
+        val g = link?.grant
+        val active = g?.active == true
+        kairoButton.text = when {
+            active && g?.mode == GrantMode.WINDOW -> "Kairo has the rover · ${(g.secondsLeft ?: 0) / 60 + 1} min"
+            active -> "Kairo is driving · tap to take back"
+            else -> "Let Kairo drive"
+        }
+        (kairoButton.background as GradientDrawable).setColor(if (active) Color.rgb(80, 140, 230) else Color.rgb(40, 46, 62))
+        kairoButton.alpha = if (link?.linked == true || active) 1f else 0.5f
+        showKairoActivity(if (active) "Kairo is driving — touch the pad or STOP to take the rover back" else null)
+    }
+
+    /** Where Kairo's hold sits on the pad: the inverse of the pad's own mixing (left = y + x, right = y - x). */
+    private fun showKairoHold(hold: Pair<Int, Int>?) {
+        if (!::kairoDot.isInitialized) return
+        if (hold == null || pad.width == 0) { kairoDot.visibility = View.GONE; return }
+        val (l, r) = hold
+        val x = ((l - r) / 200f).coerceIn(-1f, 1f)
+        val y = ((l + r) / 200f).coerceIn(-1f, 1f)
+        kairoDot.translationX = (x + 1) / 2 * pad.width - kairoDot.width / 2f
+        kairoDot.translationY = (1 - y) / 2 * pad.height - kairoDot.height / 2f
+        kairoDot.visibility = View.VISIBLE
+    }
+
+    private fun showKairoActivity(text: String?) {
+        if (!::kairoBanner.isInitialized) return
+        kairoBanner.visibility = if (text == null) View.GONE else View.VISIBLE
+        kairoBanner.text = text ?: ""
+    }
+
+    private fun onKairoToggle() {
+        val s = link ?: return
+        when {
+            s.grant.active -> s.endGrant(GrantEnd.TOGGLE_OFF)
+            prefs.pilotToken == null -> showNotice("Set up the pilot credential first")
+            !s.linked -> showNotice("Connect to the rover first")
+            else -> s.startGrant(null)
+        }
+        updateKairoUi()
     }
 
     override fun onLightSupported(supported: Boolean) {
@@ -383,21 +447,43 @@ class RoverActivity : Activity(), RoverEngine.Listener {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.42f)
         }
         row.addView(video)
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f).apply { leftMargin = dp(10) }
+        }
         lightButton = Button(this).apply {
             text = "Light off"; isAllCaps = false; textSize = 15f; isEnabled = false; alpha = 0.5f
             background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.rgb(40, 46, 62)) }
             setTextColor(fg)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f).apply { leftMargin = dp(10) }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             setOnClickListener { engine?.setLight(lastStatus?.lightOn != true) } // the light doesn't take the rover back
         }
-        row.addView(lightButton)
+        controls.addView(lightButton)
+        kairoButton = Button(this).apply {
+            text = "Let Kairo drive"; isAllCaps = false; textSize = 14f
+            background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.rgb(40, 46, 62)) }
+            setTextColor(fg)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(6) }
+            setOnClickListener { onKairoToggle() }
+        }
+        controls.addView(kairoButton)
+        row.addView(controls)
         bottom.addView(row)
+        kairoBanner = text("", 13f, Color.rgb(150, 200, 255), bold = true).apply {
+            visibility = View.GONE; setPadding(0, dp(6), 0, 0)
+        }
+        bottom.addView(kairoBanner)
 
-        val pad = FrameLayout(this).apply {
+        pad = FrameLayout(this).apply {
             background = GradientDrawable().apply { setColor(Color.rgb(28, 32, 44)); cornerRadius = dp(18).toFloat() }
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) }
             addView(text("Hold to drive · lift to stop", 13f, dim).apply { gravity = Gravity.CENTER }, FrameLayout.LayoutParams(-1, -1))
         }
+        kairoDot = View(this).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.rgb(80, 140, 230)) }
+        }
+        pad.addView(kairoDot, FrameLayout.LayoutParams(dp(44), dp(44)))
         pad.setOnTouchListener { v, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {

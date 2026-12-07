@@ -29,6 +29,8 @@ class RoverLinkService : Service(), RoverEngine.Listener {
     companion object {
         private const val CHANNEL = "rover"
         private const val NOTIFICATION_ID = 7
+        const val ACTION_STOP = "icu.kairo.link.rover.STOP"
+        const val ACTION_END = "icu.kairo.link.rover.END"
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, RoverLinkService::class.java))
@@ -71,6 +73,10 @@ class RoverLinkService : Service(), RoverEngine.Listener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        when (intent?.action) {
+            ACTION_STOP -> { blaineInput(GrantEnd.STOP_PRESSED); engine?.stop() }
+            ACTION_END -> endGrant(GrantEnd.END_NOW)
+        }
         return START_NOT_STICKY // never revive a rover link on its own
     }
 
@@ -122,7 +128,7 @@ class RoverLinkService : Service(), RoverEngine.Listener {
         sync()
     }
 
-    /** Pad or STOP from Blaine: he takes the rover back; any move of Kairo's ends now. */
+    /** Pad or STOP from Blaine takes the rover back; any move of Kairo's ends now. */
     fun blaineInput(reason: GrantEnd) {
         if (!grant.active && !runner.running) return
         val cut = arbiter.onBlaineInput(reason)
@@ -177,14 +183,27 @@ class RoverLinkService : Service(), RoverEngine.Listener {
 
     private fun notification(): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, RoverActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Builder(this, CHANNEL)
+        val window = grant.active && grant.mode == GrantMode.WINDOW
+        val text = when {
+            window -> "Kairo has the rover — ${((grant.secondsLeft ?: 0) + 59) / 60} min left"
+            grant.active -> "Kairo is driving — you're watching"
+            linked -> "Connected"
+            else -> "Bluetooth LE link"
+        }
+        val b = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_link)
             .setContentTitle("Kairo's rover")
-            .setContentText(if (linked) "Connected" else "Bluetooth LE link")
+            .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
-            .build()
+        if (window) {
+            fun action(code: Int, label: String, act: String) = Notification.Action.Builder(null, label,
+                PendingIntent.getService(this, code, Intent(this, RoverLinkService::class.java).setAction(act),
+                    PendingIntent.FLAG_IMMUTABLE)).build()
+            b.addAction(action(1, "STOP", ACTION_STOP)).addAction(action(2, "End now", ACTION_END))
+        }
+        return b.build()
     }
 
     // RoverEngine.Listener: fan out on the main thread, remembering the latest for late binders.
