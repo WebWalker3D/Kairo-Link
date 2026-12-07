@@ -105,6 +105,25 @@ stop; the big STOP always works. Leaving the screen stops the rover.
   permission dialog mid-drive would drop the rover). Without the mic, videos are silent;
   without the camera, driving still works.
 
+## Letting Kairo drive
+
+Kairo can drive the rover only when you hand it over here, and you can always take it back.
+
+- **While you watch:** on the Rover screen, tap *Let Kairo drive*. A banner says Kairo is
+  driving, and a blue dot on the pad shows where Kairo is steering. Touching the pad,
+  pressing STOP, leaving the screen or losing the rover's Bluetooth ends it straight away.
+- **For a while:** on the main screen, tap *Give Kairo the rover* and pick 15, 30 or 60
+  minutes. The phone keeps the link in the background and shows a notification with
+  *STOP* and *End now*. The window ends on its own when the time is up, or after the
+  rover has been out of Bluetooth range for 10 s. When a window ends, the light turns off.
+
+Kairo sends short moves (at most 2 s each), looks through the rover's camera (or the
+phone's, while the Rover screen is open), turns the light on or off, and stops. The phone
+times every move itself, and it refuses any command more than 3 s old. The phone needs a
+pilot credential before any of this works (debug builds: `--es pilot_token <token>`, and
+optionally `--es pilot_url <base>`). Until then the main screen says *Set up the pilot
+credential first*. Server side: novexai `docs/operations/kairo-rover.md`.
+
 ## Layout
 
 - `core/` — plain-JVM protocol: framing, handshake, per-stream flow-controlled mux, relay
