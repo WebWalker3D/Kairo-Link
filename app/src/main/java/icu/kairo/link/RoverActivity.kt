@@ -412,6 +412,11 @@ class RoverActivity : Activity(), RoverEngine.Listener {
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.15f)
+            // The app draws edge to edge (targetSdk 36): keep STOP clear of the navigation bar.
+            setOnApplyWindowInsetsListener { v, insets ->
+                val nav = insets.getInsets(android.view.WindowInsets.Type.systemBars()).bottom
+                v.setPadding(dp(12), dp(8), dp(12), dp(12) + nav); insets
+            }
         }
         state = text("", 14f, fg, bold = true).also(bottom::addView)
         detail = text("", 11f, dim, mono = true).apply { maxLines = 2 }.also(bottom::addView)
