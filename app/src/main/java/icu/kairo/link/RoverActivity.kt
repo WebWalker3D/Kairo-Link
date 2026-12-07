@@ -3,14 +3,19 @@ package icu.kairo.link
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
@@ -29,19 +34,20 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import icu.kairo.link.core.PairingCode
-import icu.kairo.link.core.rover.MjpegReader
+import icu.kairo.link.core.rover.GrantEnd
+import icu.kairo.link.core.rover.GrantMode
 import icu.kairo.link.core.rover.RoverStatus
 import icu.kairo.link.core.rover.StopReason
 import icu.kairo.link.record.CameraFeed
 import icu.kairo.link.record.GlCompositor
 import icu.kairo.link.record.StackRecorder
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlin.math.roundToInt
 
 /**
  * Drives Kairo's rover by hand: hold the pad to move, lift to stop, big STOP.
- * Visible-screen only. Leaving, backgrounding or losing focus stops the rover.
+ * The Bluetooth link lives in [RoverLinkService]. Leaving, backgrounding or losing focus
+ * stops the rover and ends a supervised handover to Kairo; only a timed window Blaine gave
+ * Kairo keeps the link (and Kairo's moves) going without this screen.
  * Leaving or backgrounding also stops and saves any recording; a brief focus loss
  * (notification shade, heads-up call) does not cut the video.
  *
@@ -50,7 +56,9 @@ import kotlin.math.roundToInt
  */
 class RoverActivity : Activity(), RoverEngine.Listener {
     private lateinit var prefs: Prefs
-    private var engine: RoverEngine? = null
+    private var link: RoverLinkService? = null
+    private var bound = false
+    private val engine: RoverEngine? get() = link?.engine
     private lateinit var state: TextView
     private lateinit var detail: TextView
     private lateinit var codeBox: LinearLayout
@@ -61,8 +69,20 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     private lateinit var notice: TextView
     private lateinit var recordButton: TextView
     private lateinit var lightButton: Button
-    @Volatile private var streamUrl: String? = null
-    private var streamThread: Thread? = null
+    private val frameSink: (Bitmap) -> Unit = { bmp ->
+        compositor?.pushRoverFrame(bmp)
+        runOnUiThread { if (resumed) video.setImageBitmap(bmp) }
+    }
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            val s = (binder as RoverLinkService.LocalBinder).service
+            link = s
+            s.addListener(this@RoverActivity)
+            s.frames.subscribe(frameSink)
+            if (resumed) connectIfReady()
+        }
+        override fun onServiceDisconnected(name: ComponentName) { link = null }
+    }
 
     @Volatile private var compositor: GlCompositor? = null
     private var camera: CameraFeed? = null
@@ -90,32 +110,44 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     override fun onResume() {
         super.onResume()
         resumed = true
-        connectIfReady()
+        bound = bindService(Intent(this, RoverLinkService::class.java), connection, Context.BIND_AUTO_CREATE)
         startCamera()
     }
 
+    private val windowGrant get() = link?.grant?.let { it.active && it.mode == GrantMode.WINDOW } == true
+
     override fun onPause() {
-        // Leaving the screen ends the session: STOP, then disconnect. No background link.
-        engine?.pause()
-        engine?.stop()
-        engine?.close()
-        engine = null
-        stopStream()
+        // Leaving the screen stops the rover and ends a supervised handover; the link closes
+        // too unless Blaine gave Kairo a timed window, which carries on in the background.
+        link?.let { s ->
+            if (!windowGrant) {
+                s.endGrant(GrantEnd.LEFT_SCREEN)
+                s.engine?.pause(); s.engine?.stop()
+            }
+            leaveScreen(s)
+        }
+        if (bound) unbindService(connection)
+        bound = false; link = null
         resumed = false
         stopCamera() // also stops and saves any recording
         super.onPause()
     }
 
+    private fun leaveScreen(s: RoverLinkService) {
+        s.frames.unsubscribe(frameSink)
+        s.removeListener(this)
+        s.closeLinkIfIdle()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) { engine?.pause(); engine?.stop() } else engine?.resume()
+        if (hasFocus) return run { engine?.resume() }
+        if (windowGrant) return // Kairo is driving on Blaine's timed window; this screen isn't its supervision
+        link?.endGrant(GrantEnd.LEFT_SCREEN)
+        engine?.pause(); engine?.stop()
     }
 
     override fun onDestroy() {
-        engine?.stop()
-        engine?.close()
-        engine = null
-        stopStream()
         stopCamera()
         super.onDestroy()
     }
@@ -135,8 +167,9 @@ class RoverActivity : Activity(), RoverEngine.Listener {
             askedMedia = true
             return requestPermissions(needed.toTypedArray(), 2)
         }
-        if (engine == null) engine = RoverEngine(this, code, this)
-        engine?.connect()
+        val s = link ?: return // onServiceConnected calls back
+        RoverLinkService.start(this)
+        s.connect(code)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -149,7 +182,6 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     override fun onState(state: String) = showState(state)
 
     override fun onRejected() {
-        engine?.close(); engine = null
         codeBox.visibility = View.VISIBLE
         detail.text = ""
     }
@@ -191,35 +223,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     }
 
     override fun onLiveView(url: String?) {
-        if (url == streamUrl) return
-        stopStream()
-        streamUrl = url
-        if (url != null) startStream(url)
-    }
-
-    private fun startStream(url: String) {
-        streamThread = Thread {
-            runCatching {
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 3_000; conn.readTimeout = 5_000
-                conn.inputStream.use { input ->
-                    val reader = MjpegReader(input)
-                    while (streamUrl == url && !Thread.currentThread().isInterrupted) {
-                        val jpeg = reader.next() ?: break
-                        val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: continue
-                        compositor?.pushRoverFrame(bmp)
-                        runOnUiThread { if (streamUrl == url) video.setImageBitmap(bmp) }
-                    }
-                }
-                conn.disconnect()
-            }
-        }.apply { isDaemon = true; start() }
-    }
-
-    private fun stopStream() {
-        streamUrl = null
-        streamThread?.interrupt()
-        streamThread = null
+        if (url == null) video.setImageDrawable(null) // the service's RoverFrames follows the URL
     }
 
     // Phone camera and recording
@@ -363,7 +367,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
                     prefs.roverCode = PairingCode.format(n)
                     getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(codeInput.windowToken, 0)
                     codeInput.clearFocus()
-                    engine?.close(); engine = null
+                    link?.resetLink()
                     connectIfReady()
                 }
             }
@@ -384,7 +388,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
             background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.rgb(40, 46, 62)) }
             setTextColor(fg)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f).apply { leftMargin = dp(10) }
-            setOnClickListener { engine?.setLight(lastStatus?.lightOn != true) }
+            setOnClickListener { engine?.setLight(lastStatus?.lightOn != true) } // the light doesn't take the rover back
         }
         row.addView(lightButton)
         bottom.addView(row)
@@ -402,6 +406,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
                     val scale = speed.progress + 10
                     val left = ((y + x).coerceIn(-1f, 1f) * scale).roundToInt()
                     val right = ((y - x).coerceIn(-1f, 1f) * scale).roundToInt()
+                    link?.blaineInput(GrantEnd.PAD_TOUCH) // Blaine's hand always wins: Kairo stops driving
                     engine?.hold(left, right)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> engine?.release()
@@ -422,8 +427,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
         speedRow.addView(TextView(this).apply {
             text = "Change code"; textSize = 12f; setTextColor(dim)
             setOnClickListener {
-                engine?.stop(); engine?.close(); engine = null
-                stopStream()
+                link?.resetLink()
                 codeInput.setText("")
                 codeBox.visibility = View.VISIBLE
                 detail.text = ""
@@ -436,7 +440,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
             text = "STOP"; textSize = 26f; setTextColor(Color.WHITE); isAllCaps = false
             background = GradientDrawable().apply { setColor(Color.rgb(200, 40, 40)); cornerRadius = dp(14).toFloat() }
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(84)).apply { topMargin = dp(8) }
-            setOnClickListener { engine?.stop() }
+            setOnClickListener { link?.blaineInput(GrantEnd.STOP_PRESSED); engine?.stop() }
         })
         root.addView(bottom)
 

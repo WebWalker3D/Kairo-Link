@@ -44,6 +44,10 @@
             android:name=".LinkService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <service
+            android:name=".RoverLinkService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
 
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>

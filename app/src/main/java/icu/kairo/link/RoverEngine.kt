@@ -44,6 +44,8 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
         fun onRejected()
         /** Whether this rover's firmware has the LIGHT characteristic (build 2+). */
         fun onLightSupported(supported: Boolean) {}
+        /** Paired and ready to drive (true), or the Bluetooth link dropped (false). */
+        fun onLink(connected: Boolean) {}
     }
 
     private val app = context.applicationContext
@@ -189,6 +191,7 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
                 loop = null; sessionKey = null; busy = false; queue.clear()
                 main.removeCallbacks(ticker)
                 listener.onLiveView(null)
+                listener.onLink(false)
                 if (!closed) {
                     listener.onState("Disconnected — reconnecting…")
                     main.postDelayed({ connect() }, 2_000) // screen is visible: keep trying
@@ -257,6 +260,7 @@ class RoverEngine(context: Context, code: String, private val listener: Listener
                 lightSeq = 1L
                 loop = DriveLoop(sk)
                 listener.onState("Connected")
+                listener.onLink(true)
                 enqueue(GattOp.EnableStatus)
                 enqueue(GattOp.Read(RoverUuids.STATUS))
                 enqueue(GattOp.Read(RoverUuids.LIVEVIEW))
