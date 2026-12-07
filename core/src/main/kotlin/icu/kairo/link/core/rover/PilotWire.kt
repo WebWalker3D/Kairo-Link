@@ -30,6 +30,12 @@ object PilotWire {
             .put("frame_b64", frame?.let { Base64.getEncoder().encodeToString(it) } ?: JSONObject.NULL)
             .toString()
 
+    private val LAN_HTTP = Regex("""^http://(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(:\d{1,5})?(/.*)?$""")
+    private val HTTPS = Regex("""^https://[A-Za-z0-9.-]+(:\d{1,5})?(/[^\s]*)?$""")
+
+    /** The phone credential goes to this URL: https anywhere, or plain http only to a private LAN address. */
+    fun safePilotUrl(url: String): Boolean = HTTPS.matches(url) || LAN_HTTP.matches(url)
+
     fun session(bootId: String): String =
         JSONObject().put("boot_id", bootId).put("capabilities", JSONArray().put("rover_pilot")).toString()
 }

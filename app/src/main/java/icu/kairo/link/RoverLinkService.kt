@@ -56,11 +56,14 @@ class RoverLinkService : Service(), RoverEngine.Listener {
     val grantListeners = LinkedHashSet<() -> Unit>()
 
     lateinit var relay: PilotRelay; private set
-    private var boundClients = 0
+    /** True while the drive screen is open; the main screen also binds but does not keep the link alive. */
+    @Volatile private var driveScreenOpen = false
 
-    override fun onBind(intent: Intent?): IBinder { boundClients++; return binder }
-    override fun onRebind(intent: Intent?) { boundClients++ }
-    override fun onUnbind(intent: Intent?): Boolean { boundClients = maxOf(0, boundClients - 1); return true }
+    fun attachDriveScreen() { driveScreenOpen = true }
+    fun detachDriveScreen() { driveScreenOpen = false; if (!grant.active) closeLinkIfIdle() }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+    override fun onUnbind(intent: Intent?): Boolean = true
 
     override fun onCreate() {
         super.onCreate()
@@ -85,7 +88,7 @@ class RoverLinkService : Service(), RoverEngine.Listener {
         endGrant(GrantEnd.LEFT_SCREEN)
         relay.close()
         engine?.stop(); engine?.close(); engine = null
-        frames.close()
+        frames.close() // any pending frame request resolves into a closed relay, which ignores it
         super.onDestroy()
     }
 
@@ -169,7 +172,7 @@ class RoverLinkService : Service(), RoverEngine.Listener {
             grantListeners.toList().forEach { it() }
             if (active) main.post(watchdog)
             // A window that ends with no drive screen open takes the link with it.
-            else if (boundClients == 0) main.post { if (!grant.active && boundClients == 0) closeLinkIfIdle() }
+            else if (!driveScreenOpen) main.post { if (!grant.active && !driveScreenOpen) closeLinkIfIdle() }
         }
     }
 

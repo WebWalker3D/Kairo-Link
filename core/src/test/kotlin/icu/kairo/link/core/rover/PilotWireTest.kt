@@ -42,4 +42,15 @@ class PilotWireTest {
         assertEquals("/9gB", r.getString("frame_b64")); assertTrue(r.isNull("reason"))
         assertTrue(JSONObject(PilotWire.result("s1", "r1", "refused", 0, "expired", null)).isNull("frame_b64"))
     }
+
+    @Test fun pilot_url_must_be_https_or_a_private_lan_address() {
+        assertTrue(PilotWire.safePilotUrl("https://connect.kairo.icu/memory/v1/sensory"))
+        assertTrue(PilotWire.safePilotUrl("http://10.0.0.132:8765/v1/sensory"))
+        assertTrue(PilotWire.safePilotUrl("http://192.168.1.5:8765/x"))
+        assertTrue(PilotWire.safePilotUrl("http://172.20.0.2/x"))
+        for (bad in listOf("http://evil.example/x", "http://8.8.8.8/x", "http://172.40.0.2/x", "ftp://10.0.0.1/x",
+                "http://10.0.0.1.evil.example/x", "http://user@evil.example/x", "not a url", "")) {
+            assertEquals(bad, false, PilotWire.safePilotUrl(bad))
+        }
+    }
 }

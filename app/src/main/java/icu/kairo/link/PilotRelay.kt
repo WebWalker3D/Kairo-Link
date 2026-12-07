@@ -62,7 +62,7 @@ class PilotRelay(private val svc: RoverLinkService, private val prefs: Prefs) {
         val ended = report
         stopPolling()
         main.removeCallbacks(reporter)
-        client?.let { c -> ended?.let { r -> io.execute { send(c, r) } } }
+        client?.let { c -> ended?.let { r -> submit { send(c, r) } } }
         if (ended?.mode == GrantMode.WINDOW) svc.engine?.setLight(false) // a window ends dark
         onActivity(null)
     }
@@ -72,7 +72,12 @@ class PilotRelay(private val svc: RoverLinkService, private val prefs: Prefs) {
         poller?.interrupt(); poller = null
     }
 
-    fun close() { stop(); io.shutdown() }
+    @Volatile private var closed = false
+
+    fun close() { closed = true; stop(); io.shutdown() }
+
+    /** Reports and results go through here: once the relay is closed they quietly do nothing. */
+    private fun submit(job: Runnable) { if (!closed) runCatching { io.execute(job) } }
 
     private fun pollLoop(c: PilotClient, grantId: String) {
         var backoff = 1_000L
@@ -82,10 +87,12 @@ class PilotRelay(private val svc: RoverLinkService, private val prefs: Prefs) {
                 val body = c.poll(grantId)
                 val at = SystemClock.elapsedRealtime()
                 val cmds = PilotWire.parseCommands(body, at)
-                if (cmds.isNotEmpty()) main.post { cmds.forEach { (cmd, received) -> execute(c, cmd, received) } }
+                if (cmds.isNotEmpty() && running) main.post {
+                    if (running && !closed) cmds.forEach { (cmd, received) -> execute(c, cmd, received) }
+                }
                 backoff = 1_000L
             } catch (e: PilotClient.HttpError) {
-                if (e.code == 409) runCatching { c.openSession() } // our session was replaced: open a new one
+                if (e.code == 409) runCatching { c.openSession(); report?.let { send(c, it) } } // our session was replaced: open a new one
                 if (e.code == 401 || e.code == 403) Log.w(TAG, "pilot credential refused (${e.code})")
                 if (!pause(backoff)) return
                 backoff = minOf(backoff * 2, 5_000L)
@@ -106,9 +113,9 @@ class PilotRelay(private val svc: RoverLinkService, private val prefs: Prefs) {
             val r = report
             val now = SystemClock.elapsedRealtime()
             val c = client
-            if (r != null && c != null && c.sessionId != null && (r != lastSent || now - lastSentAt >= 10_000)) {
+            if (r != null && c != null && c.sessionId != null && (r?.copy(secondsLeft = null) != lastSent?.copy(secondsLeft = null) || now - lastSentAt >= 10_000)) {
                 lastSent = r; lastSentAt = now
-                io.execute { send(c, r) }
+                submit { send(c, r) }
             }
             if (running) main.postDelayed(this, 1_000)
         }
@@ -186,8 +193,8 @@ class PilotRelay(private val svc: RoverLinkService, private val prefs: Prefs) {
     }
 
     private fun settle(c: PilotClient, cmd: PilotCommand, status: String, ranMs: Int, reason: String?, frame: ByteArray?) {
-        io.execute {
-            val sid = c.sessionId ?: return@execute
+        submit {
+            val sid = c.sessionId ?: return@submit
             runCatching { c.settle(PilotWire.result(sid, cmd.requestId, status, ranMs, reason, frame)) }
                 .onFailure { Log.w(TAG, "result not delivered: ${it.message}") }
         }

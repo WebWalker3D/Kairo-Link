@@ -84,6 +84,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val s = (binder as RoverLinkService.LocalBinder).service
             link = s
+            s.attachDriveScreen()
             s.addListener(this@RoverActivity)
             s.frames.subscribe(frameSink)
             s.grantListeners.add(grantSink)
@@ -147,6 +148,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     }
 
     private fun leaveScreen(s: RoverLinkService) {
+        s.detachDriveScreen()
         s.grantListeners.remove(grantSink)
         s.relay.onActivity = {}
         s.relay.onHold = {}
@@ -154,7 +156,6 @@ class RoverActivity : Activity(), RoverEngine.Listener {
         s.relay.phoneCamera = null
         s.frames.unsubscribe(frameSink)
         s.removeListener(this)
-        s.closeLinkIfIdle()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

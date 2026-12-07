@@ -120,7 +120,8 @@ class MainActivity : Activity() {
         if (prefs.role == Role.RELAY && prefs.code == null) prefs.code = PairingCode.generate()
         intent.getStringExtra("interval")?.let { prefs.interval = it }
         intent.getStringExtra("pilot_token")?.takeIf { it.length >= 32 }?.let { prefs.pilotToken = it }
-        intent.getStringExtra("pilot_url")?.takeIf { it.startsWith("https://") || it.startsWith("http://") }?.let { prefs.pilotUrl = it }
+        // The bearer token goes to this URL: https, or plain http only to a private-LAN address (bench stub).
+        intent.getStringExtra("pilot_url")?.takeIf { icu.kairo.link.core.rover.PilotWire.safePilotUrl(it) }?.let { prefs.pilotUrl = it }
         if (intent.getBooleanExtra("selftest", false)) runSelfTest()
         if (intent.hasExtra("start")) {
             if (intent.getBooleanExtra("start", false)) { prefs.enabled = true; LinkService.start(this) }
