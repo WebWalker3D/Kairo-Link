@@ -8,7 +8,11 @@ java {
 }
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 
-dependencies { testImplementation("junit:junit:4.13.2") }
+dependencies {
+    compileOnly("org.json:json:20240303") // provided by Android at runtime
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
 
 tasks.test {
     testLogging {
