@@ -16,8 +16,11 @@ object StackLayout {
     private const val HALF = HEIGHT / 2
 
     /** Normalised (0..1) crop of an upright camera frame that fills the top 1080×960 half. */
-    fun cameraCrop(srcW: Int, srcH: Int): RectF {
-        val target = WIDTH.toFloat() / HALF
+    fun cameraCrop(srcW: Int, srcH: Int): RectF = cropToFill(srcW, srcH, WIDTH, HALF)
+
+    /** Normalised (0..1) centre crop of a srcW×srcH frame that fills a dstW×dstH area without stretching. */
+    fun cropToFill(srcW: Int, srcH: Int, dstW: Int, dstH: Int): RectF {
+        val target = dstW.toFloat() / dstH
         val src = srcW.toFloat() / srcH
         return if (src > target) {
             val keep = target / src

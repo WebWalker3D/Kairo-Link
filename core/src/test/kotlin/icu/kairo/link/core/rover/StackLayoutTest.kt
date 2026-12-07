@@ -40,4 +40,7 @@ class StackLayoutTest {
         assertFalse(c.isStale(2999))
         assertTrue(c.isStale(3001))
     }
+
+    @Test fun crop_to_fill_for_a_viewfinder() =
+        assertRect(RectF(0f, 0.2f, 1f, 0.8f), StackLayout.cropToFill(1080, 1920, 1080, 1152))
 }
