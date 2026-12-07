@@ -53,10 +53,18 @@ class RoverLinkService : Service(), RoverEngine.Listener {
     /** Told about every grant change (start, end) on the main thread; Task 7's relay and the UI listen. */
     val grantListeners = LinkedHashSet<() -> Unit>()
 
-    override fun onBind(intent: Intent?): IBinder = binder
+    lateinit var relay: PilotRelay; private set
+    private var boundClients = 0
+
+    override fun onBind(intent: Intent?): IBinder { boundClients++; return binder }
+    override fun onRebind(intent: Intent?) { boundClients++ }
+    override fun onUnbind(intent: Intent?): Boolean { boundClients = maxOf(0, boundClients - 1); return true }
 
     override fun onCreate() {
         super.onCreate()
+        relay = PilotRelay(this, Prefs(this))
+        grantListeners.add { relay.onGrantChanged() }
+        onMoveCut = relay::onMoveCut
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Kairo's rover", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
     }
@@ -67,7 +75,9 @@ class RoverLinkService : Service(), RoverEngine.Listener {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(watchdog)
         endGrant(GrantEnd.LEFT_SCREEN)
+        relay.close()
         engine?.stop(); engine?.close(); engine = null
         frames.close()
         super.onDestroy()
@@ -105,30 +115,64 @@ class RoverLinkService : Service(), RoverEngine.Listener {
         stopSelf()
     }
 
+    /** Blaine hands the rover to Kairo: supervised (null) or a timed window of 15/30/60 minutes. */
+    fun startGrant(windowMinutes: Int?) {
+        if (grant.active) grant.end(GrantEnd.TOGGLE_OFF).also { sync() }
+        if (windowMinutes == null) grant.startSupervised() else grant.startWindow(windowMinutes)
+        sync()
+    }
+
     /** Pad or STOP from Blaine: he takes the rover back; any move of Kairo's ends now. */
     fun blaineInput(reason: GrantEnd) {
-        val wasActive = grant.active
+        if (!grant.active && !runner.running) return
         val cut = arbiter.onBlaineInput(reason)
         if (cut != null) engine?.release()
-        if (wasActive) grantChanged()
         cut?.let { onMoveCut(it) }
+        sync()
     }
 
     fun endGrant(reason: GrantEnd) {
-        if (!grant.active) return
         grant.end(reason)
-        val cut = arbiter.onGrantEnded()
-        if (cut != null) engine?.stop()
-        grantChanged()
-        cut?.let { onMoveCut(it) }
+        sync()
     }
 
-    /** Set by the relay (Task 7) to report a move Kairo started that was cut short. */
+    /** Set by the relay to report a move Kairo started that was cut short. */
     var onMoveCut: (PilotArbiter.Cut) -> Unit = {}
 
-    fun grantChanged() {
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
-        grantListeners.toList().forEach { it() }
+    private var wasActive = false
+    private var shownMinutes = -1
+
+    /**
+     * Every grant change funnels here (and a 1 s watchdog, since a window or a Bluetooth gap
+     * ends by time alone): an ended grant cuts Kairo's move and stops the rover, once.
+     */
+    private fun sync() {
+        val active = grant.active
+        if (wasActive && !active) {
+            val cut = arbiter.onGrantEnded()
+            if (cut != null) engine?.stop()
+            cut?.let { onMoveCut(it) }
+        }
+        val minutes = grant.secondsLeft?.let { (it + 59) / 60 } ?: -1
+        if (wasActive != active || minutes != shownMinutes) {
+            shownMinutes = minutes
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
+        }
+        if (wasActive != active) {
+            wasActive = active
+            grantListeners.toList().forEach { it() }
+            if (active) main.post(watchdog)
+            // A window that ends with no drive screen open takes the link with it.
+            else if (boundClients == 0) main.post { if (!grant.active && boundClients == 0) closeLinkIfIdle() }
+        }
+    }
+
+    private val watchdog = object : Runnable {
+        override fun run() {
+            sync()
+            main.removeCallbacks(this)
+            if (wasActive) main.postDelayed(this, 1_000)
+        }
     }
 
     private fun notification(): Notification {
@@ -158,12 +202,8 @@ class RoverLinkService : Service(), RoverEngine.Listener {
     override fun onLink(connected: Boolean) {
         linked = connected
         if (connected) grant.bleBack()
-        else {
-            val wasActive = grant.active
-            val cut = arbiter.onLinkLost()
-            if (wasActive && !grant.active) grantChanged()
-            cut?.let { onMoveCut(it) }
-        }
+        else arbiter.onLinkLost()?.let { onMoveCut(it) }
+        sync()
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
         listeners.toList().forEach { it.onLink(connected) }
     }

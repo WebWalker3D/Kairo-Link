@@ -64,6 +64,7 @@ class GlCompositor {
     private val pendingRover = AtomicReference<Bitmap?>(null)
     private val feed = RoverFeedClock()
     @Volatile private var released = false
+    private val pendingSnapshot = AtomicReference<((ByteArray?) -> Unit)?>(null)
 
     /** Sets up EGL on the GL thread, then hands the camera's SurfaceTexture to [onCameraTexture] on the main thread. */
     fun start(viewfinder: Surface, onCameraTexture: (SurfaceTexture) -> Unit) = gl.post {
@@ -114,6 +115,7 @@ class GlCompositor {
 
     fun release() {
         released = true
+        pendingSnapshot.getAndSet(null)?.invoke(null)
         gl.post {
             cameraST?.release(); cameraST = null
             if (display != EGL14.EGL_NO_DISPLAY) {
@@ -127,6 +129,31 @@ class GlCompositor {
             context = EGL14.EGL_NO_CONTEXT; display = EGL14.EGL_NO_DISPLAY
             thread.quitSafely()
         }
+    }
+
+    /**
+     * One JPEG of the viewfinder as Blaine sees it (for Kairo's "look" through the phone),
+     * taken at the next camera frame; null if the compositor is gone. [cb] runs off the GL thread.
+     */
+    fun captureCamera(cb: (ByteArray?) -> Unit) {
+        if (released) return cb(null)
+        pendingSnapshot.getAndSet(cb)?.invoke(null)
+    }
+
+    private fun snapshot(w: Int, h: Int, cb: (ByteArray?) -> Unit) {
+        val pixels = java.nio.ByteBuffer.allocateDirect(w * h * 4).order(java.nio.ByteOrder.nativeOrder())
+        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels)
+        Thread {
+            val jpeg = runCatching {
+                val raw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(pixels.rewind()) }
+                val flip = android.graphics.Matrix().apply { preScale(1f, -1f) } // GL rows run bottom-up
+                val upright = Bitmap.createBitmap(raw, 0, 0, w, h, flip, false)
+                java.io.ByteArrayOutputStream().use { out ->
+                    upright.compress(Bitmap.CompressFormat.JPEG, 85, out); out.toByteArray()
+                }
+            }.getOrNull()
+            cb(jpeg)
+        }.apply { isDaemon = true; start() }
     }
 
     private fun <T> onGl(block: () -> T): T? {
@@ -153,6 +180,7 @@ class GlCompositor {
             GLES20.glViewport(0, 0, viewW, viewH)
             clear()
             drawCamera(StackLayout.cropToFill(cameraW, cameraH, viewW, viewH))
+            pendingSnapshot.getAndSet(null)?.let { snapshot(viewW, viewH, it) }
             EGL14.eglSwapBuffers(display, viewSurface)
 
             if (encSurface != EGL14.EGL_NO_SURFACE) {

@@ -46,6 +46,14 @@ class Prefs(context: Context) {
     var roverCode: String?
         get() = sp.getString("rover_code", null)
         set(v) = sp.edit().putString("rover_code", v).apply()
+    /** Kairo's memory service, sensory routes (rover pilot, design 2026-12-07). */
+    var pilotUrl: String
+        get() = sp.getString("pilot_url", null) ?: "https://connect.kairo.icu/memory/v1/sensory"
+        set(v) = sp.edit().putString("pilot_url", v).apply()
+    /** This phone's enrolled endpoint credential (`kairo-link-s22`); null until commissioned. */
+    var pilotToken: String?
+        get() = sp.getString("pilot_token", null)
+        set(v) = sp.edit().putString("pilot_token", v).apply()
     /** True once the user started the link; it then comes back after reboots and updates. */
     var enabled: Boolean
         get() = sp.getBoolean("enabled", false)
