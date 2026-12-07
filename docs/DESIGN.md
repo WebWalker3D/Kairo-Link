@@ -60,3 +60,6 @@ pump threads; the volume is a handful of streams, so threads are fine.
   been exercised at distance.
 - Power has been reasoned from radio behaviour, not measured with a meter.
 - The relay replaces a body session when a new authenticated one arrives (one body at a time).
+- Rover recording stamps video and audio from one monotonic clock; camera pipeline latency
+  (~50–100 ms) is not compensated, so sound may lead the picture slightly. The rover's view
+  arrives at roughly 10 fps over Wi-Fi and repeats between frames in the video.

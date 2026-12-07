@@ -86,13 +86,34 @@ adb -s BODY  shell am start -n icu.kairo.link/.MainActivity --ez selftest true  
 
 (Debug builds accept those extras from any app on the phone; ship a release build for real use.)
 
+## Driving Kairo's rover
+
+The *Rover* screen drives Kairo's rover (an ESP32-CAM car) over its own BLE GATT service,
+separate from the phone-to-phone tether (wire contract: novexai
+`docs/superpowers/specs/2026-11-18-kairo-rover-protocol.md`). Hold the pad to drive, lift to
+stop; the big STOP always works. Leaving the screen stops the rover.
+
+- **Light:** toggles the rover's white LED (firmware build 2 or later; older rovers show
+  "Update the rover to use the light"). The button shows what the rover reports. The rover
+  turns the light off by itself when the phone disconnects.
+- **Recording:** the top half is the phone's back camera. *● REC* saves one portrait video
+  (1080×1920, 30 fps, with sound): the phone camera on top and the rover's own view below, to
+  *Gallery › Movies › Kairo Rover*. The rover's view needs the phone on the rover's Wi-Fi;
+  without it the bottom half reads "rover view unavailable". Leaving the screen stops and saves
+  the recording; a recording stopped before its first frame saves nothing.
+- Camera and microphone are asked for when the screen opens, before the rover connects (a
+  permission dialog mid-drive would drop the rover). Without the mic, videos are silent;
+  without the camera, driving still works.
+
 ## Layout
 
 - `core/` — plain-JVM protocol: framing, handshake, per-stream flow-controlled mux, relay
   session, CONNECT proxy, diagnostics and self-test. `./gradlew :core:test` runs the whole stack
   over a loopback socket standing in for Bluetooth.
 - `app/` — Android: `RelayEngine` (advertise + L2CAP accept), `BodyEngine` (scan, connect,
-  interval/PHY management, proxies), `LinkService` (foreground service), `MainActivity`.
+  interval/PHY management, proxies), `LinkService` (foreground service), `MainActivity`;
+  `RoverActivity`/`RoverEngine` (rover drive screen and GATT client) and `record/`
+  (`CameraFeed` → `GlCompositor` → `StackRecorder`).
 - `scripts/linktest.py` — the same measurements from a workstation through `adb forward`
   (numbers include adb's own Wi-Fi hop, which is slow — prefer the on-device self-test).
 
