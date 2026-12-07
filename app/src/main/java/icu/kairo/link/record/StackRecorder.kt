@@ -13,27 +13,41 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Log
+import icu.kairo.link.core.rover.MuxerGate
 import icu.kairo.link.core.rover.StackLayout
 import icu.kairo.link.core.rover.recordingName
 import java.time.ZoneId
 
 /**
  * Records the compositor's stacked frames (H.264) and, when allowed, the phone's mic (AAC)
- * into one MP4 in the Gallery album "Kairo Rover". [stop] is idempotent and never blocks
- * on the encoders: finishing the file happens on a background thread.
+ * into one MP4 in the Gallery album "Kairo Rover".
+ *
+ * [start] and [stop] return at once and are safe on the main thread, which is the rover's
+ * drive path: codec/MediaStore setup and teardown run on the recorder's own thread.
+ * A video failure ends the take with a message; a microphone failure keeps recording
+ * without sound.
  */
 class StackRecorder(context: Context, private val compositor: GlCompositor, private val withAudio: Boolean) {
     private val resolver = context.applicationContext.contentResolver
     private val main = Handler(Looper.getMainLooper())
     private val lock = Object()
+    private val worker = HandlerThread("recorder").apply { start() }
+    private val work = Handler(worker.looper)
 
+    /** Main thread, once the first frame can be recorded. */
+    var onStarted: (() -> Unit)? = null
+    /** Main thread, exactly once per [start]. */
     var onFinished: ((saved: Boolean, message: String) -> Unit)? = null
 
-    @Volatile var recording = false
+    /** True from [start] until the file is finished (or abandoned). */
+    @Volatile var active = false
+        private set
+    @Volatile var started = false
         private set
 
     private var uri: Uri? = null
@@ -49,15 +63,22 @@ class StackRecorder(context: Context, private val compositor: GlCompositor, priv
     private var wroteVideo = false
     private var lastAudioUs = -1L
     private var failure: String? = null
+    @Volatile private var audioFailed = false
     @Volatile private var stopping = false
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
 
-    /** Starts a recording; false (with [onFinished] called) if anything could not be set up. */
+    /** Begins a recording in the background; [onStarted] or [onFinished] reports the outcome. */
+    fun start() {
+        if (active) return
+        active = true
+        work.post { setUp() }
+    }
+
     @SuppressLint("MissingPermission") // withAudio is true only once RECORD_AUDIO is granted
-    fun start(): Boolean {
-        if (recording || stopping) return false
-        return runCatching {
+    private fun setUp() {
+        if (stopping) return // stop() already queued finish() behind this
+        runCatching {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, recordingName(System.currentTimeMillis(), ZoneId.systemDefault()))
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -83,7 +104,7 @@ class StackRecorder(context: Context, private val compositor: GlCompositor, priv
             val input = v.createInputSurface()
             v.start()
 
-            if (withAudio) {
+            if (withAudio) runCatching {
                 val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                 val rec = AudioRecord(MediaRecorder.AudioSource.CAMCORDER, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, 8192) * 2)
@@ -99,31 +120,38 @@ class StackRecorder(context: Context, private val compositor: GlCompositor, priv
                 a.configure(af, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 a.start()
                 rec.startRecording()
+                check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Microphone busy" }
+            }.onFailure {
+                Log.w(TAG, "recording without sound", it)
+                audioFailed = true
+                runCatching { mic?.release() }; mic = null
+                runCatching { audio?.release() }; audio = null
             }
 
             check(compositor.attachEncoder(input)) { "Could not connect the camera to the encoder" }
-            recording = true
             videoThread = Thread({ drainVideo(v) }, "rec-video").apply { start() }
-            if (withAudio) audioThread = Thread({ pumpAudio(mic!!, audio!!) }, "rec-audio").apply { start() }
-            true
-        }.getOrElse {
+            val m = mic; val a = audio
+            if (m != null && a != null) audioThread = Thread({ pumpAudio(m, a) }, "rec-audio").apply { start() }
+            started = true
+            main.post { if (!stopping) onStarted?.invoke() }
+        }.onFailure {
             Log.e(TAG, "start failed", it)
-            failure = it.message ?: "Recording failed to start"
-            recording = true // let stop() run its normal cleanup path
+            synchronized(lock) { failure = failure ?: (it.message ?: "Recording failed to start") }
             stop()
-            false
         }
     }
 
-    /** Ends the recording. Safe to call repeatedly and from onPause. */
+    /** Ends the recording and saves it. Returns at once; safe to call repeatedly and from onPause. */
     fun stop() {
         synchronized(lock) {
-            if (!recording || stopping) return
+            if (!active || stopping) return
             stopping = true
         }
-        compositor.detachEncoder() // no frame reaches the encoder after this returns
-        runCatching { video?.signalEndOfInputStream() }
-        Thread({ finish() }, "rec-finish").start()
+        work.post {
+            compositor.detachEncoder() // no frame reaches the encoder after this returns
+            runCatching { video?.signalEndOfInputStream() }
+            finish()
+        }
     }
 
     private fun finish() {
@@ -134,7 +162,8 @@ class StackRecorder(context: Context, private val compositor: GlCompositor, priv
         runCatching { video?.stop() }; runCatching { video?.release() }
         val saved = synchronized(lock) {
             val ok = muxing && wroteVideo && failure == null
-            if (muxing) runCatching { muxer?.stop() }.onFailure { failure = failure ?: "Could not finish the video" }
+            // A muxer that started but never got a sample throws on stop(): just release it.
+            if (muxing && wroteVideo) runCatching { muxer?.stop() }.onFailure { failure = failure ?: "Could not finish the video" }
             runCatching { muxer?.release() }
             ok && failure == null
         }
@@ -146,12 +175,16 @@ class StackRecorder(context: Context, private val compositor: GlCompositor, priv
             }
         }
         val message = when {
+            saved && withAudio && audioFailed -> "Saved to Gallery › Kairo Rover (without sound: the microphone failed)"
             saved -> "Saved to Gallery › Kairo Rover"
             failure != null -> "Recording failed: $failure"
             else -> "Recording too short — nothing saved"
         }
-        synchronized(lock) { recording = false; stopping = false }
-        main.post { onFinished?.invoke(saved, message) }
+        main.post {
+            active = false
+            onFinished?.invoke(saved, message)
+        }
+        worker.quitSafely()
     }
 
     private fun drainVideo(codec: MediaCodec) {
@@ -190,7 +223,10 @@ class StackRecorder(context: Context, private val compositor: GlCompositor, priv
                 }
                 if (stopping && idx == MediaCodec.INFO_TRY_AGAIN_LATER && !recordingAlive()) return
             }
-        }.onFailure { synchronized(lock) { failure = failure ?: "video encoder: ${it.message}" } }
+        }.onFailure {
+            synchronized(lock) { failure = failure ?: "video encoder: ${it.message}" }
+            stop() // end the take now rather than recording into a dead encoder
+        }
     }
 
     /** After stop, the video drain waits for EOS; this guards against an encoder that never sends it. */
@@ -242,12 +278,18 @@ class StackRecorder(context: Context, private val compositor: GlCompositor, priv
                     if (eos) return
                 }
             }
-        }.onFailure { synchronized(lock) { failure = failure ?: "audio encoder: ${it.message}" } }
+        }.onFailure {
+            Log.w(TAG, "audio failed; continuing without sound", it)
+            synchronized(lock) {
+                audioFailed = true
+                maybeStartMuxer() // if it was only waiting for audio, start with video alone
+            }
+        }
     }
 
     /** Call holding [lock]: the muxer starts once every track it will carry is known. */
     private fun maybeStartMuxer() {
-        if (muxing || videoTrack < 0 || (withAudio && audioTrack < 0)) return
+        if (muxing || !MuxerGate.ready(videoTrack, audioTrack, withAudio, audioFailed)) return
         muxer!!.start()
         muxing = true
     }

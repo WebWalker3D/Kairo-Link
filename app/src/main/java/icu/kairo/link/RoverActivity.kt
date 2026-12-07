@@ -41,8 +41,9 @@ import kotlin.math.roundToInt
 
 /**
  * Drives Kairo's rover by hand: hold the pad to move, lift to stop, big STOP.
- * Visible-screen only. Leaving, backgrounding or losing focus stops the rover,
- * and stops and saves any recording.
+ * Visible-screen only. Leaving, backgrounding or losing focus stops the rover.
+ * Leaving or backgrounding also stops and saves any recording; a brief focus loss
+ * (notification shade, heads-up call) does not cut the video.
  *
  * Top half: the S22+ back camera, with a record button that saves the phone camera
  * stacked over the rover's own view. Bottom half: rover view, light, pad, STOP.
@@ -250,7 +251,7 @@ class RoverActivity : Activity(), RoverEngine.Listener {
     }
 
     private fun stopCamera() {
-        recorder?.stop() // detaches from the compositor synchronously, then saves in the background
+        recorder?.stop() // returns at once; detaches and saves on the recorder's thread
         recorder = null
         ui.removeCallbacks(recordTicker)
         camera?.close(); camera = null
@@ -259,35 +260,45 @@ class RoverActivity : Activity(), RoverEngine.Listener {
         if (::recordButton.isInitialized) updateRecordUi()
     }
 
+    /** Never blocks: the recorder sets up and finishes on its own thread (the main thread drives the rover). */
     private fun toggleRecording() {
-        val active = recorder
-        if (active?.recording == true) { active.stop(); recorder = null; updateRecordUi(); return }
+        val current = recorder
+        if (current?.active == true) { current.stop(); recorder = null; updateRecordUi(); return }
         val comp = compositor ?: return showNotice("Camera isn't ready yet")
         val withAudio = granted(Manifest.permission.RECORD_AUDIO)
         if (!withAudio && !micNoticeShown) { micNoticeShown = true; showNotice("Recording without sound (microphone permission is off)") }
         val rec = StackRecorder(this, comp, withAudio)
-        rec.onFinished = { _, message -> showNotice(message); updateRecordUi() }
-        if (rec.start()) {
-            recorder = rec
+        rec.onStarted = {
             recordStartedAt = SystemClock.elapsedRealtime()
-            ui.post(recordTicker)
+            ui.removeCallbacks(recordTicker); ui.post(recordTicker)
         }
+        rec.onFinished = { _, message ->
+            if (recorder === rec) recorder = null
+            showNotice(message); updateRecordUi()
+        }
+        recorder = rec
+        rec.start()
         updateRecordUi()
     }
 
     private val recordTicker = object : Runnable {
         override fun run() {
             updateRecordUi()
-            if (recorder?.recording == true) ui.postDelayed(this, 500)
+            if (recorder?.active == true) ui.postDelayed(this, 500)
         }
     }
 
     private fun updateRecordUi() {
-        val on = recorder?.recording == true
-        recordButton.text = if (on) {
-            val s = (SystemClock.elapsedRealtime() - recordStartedAt) / 1000
-            "■ %d:%02d".format(s / 60, s % 60)
-        } else "● REC"
+        val rec = recorder
+        val on = rec?.active == true
+        recordButton.text = when {
+            !on -> "● REC"
+            rec?.started != true -> "■ starting…"
+            else -> {
+                val s = (SystemClock.elapsedRealtime() - recordStartedAt) / 1000
+                "■ %d:%02d".format(s / 60, s % 60)
+            }
+        }
         (recordButton.background as GradientDrawable).setColor(if (on) Color.rgb(200, 40, 40) else Color.argb(170, 0, 0, 0))
     }
 

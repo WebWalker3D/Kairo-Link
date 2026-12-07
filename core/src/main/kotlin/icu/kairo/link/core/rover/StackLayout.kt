@@ -58,3 +58,9 @@ class RoverFeedClock(private val staleAfterMs: Long = 2000) {
         return nowMs - last > staleAfterMs
     }
 }
+
+/** When the recorder's MP4 muxer may start: video always; audio only if wanted and still working. */
+object MuxerGate {
+    fun ready(videoTrack: Int, audioTrack: Int, wantAudio: Boolean, audioFailed: Boolean): Boolean =
+        videoTrack >= 0 && (!wantAudio || audioFailed || audioTrack >= 0)
+}

@@ -38,6 +38,7 @@ class CameraFeed(context: Context) {
     private var session: CameraCaptureSession? = null
     private var surface: Surface? = null
     @Volatile private var closed = false
+    @Volatile private var opening = false // an open in flight keeps the thread alive so it can be closed
 
     /** Upright (portrait) size of the frames the compositor receives. */
     val sensorSize: Size
@@ -62,20 +63,27 @@ class CameraFeed(context: Context) {
         val id = cameraId ?: return onError("No back camera")
         target.setDefaultBufferSize(bufferSize.width, bufferSize.height)
         val out = Surface(target).also { surface = it }
+        opening = true
         runCatching {
             manager.openCamera(id, executor, object : CameraDevice.StateCallback() {
                 override fun onOpened(cam: CameraDevice) {
-                    if (closed) return cam.close()
+                    opening = false
+                    if (closed) { cam.close(); thread.quitSafely(); return } // left the screen while opening
                     device = cam
                     startSession(cam, out, onError)
                 }
-                override fun onDisconnected(cam: CameraDevice) { cam.close(); device = null }
-                override fun onError(cam: CameraDevice, error: Int) {
+                override fun onDisconnected(cam: CameraDevice) {
+                    opening = false
                     cam.close(); device = null
-                    onError("Camera error $error")
+                    if (closed) thread.quitSafely()
+                }
+                override fun onError(cam: CameraDevice, error: Int) {
+                    opening = false
+                    cam.close(); device = null
+                    if (closed) thread.quitSafely() else onError("Camera error $error")
                 }
             })
-        }.onFailure { onError("Camera unavailable: ${it.message}") }
+        }.onFailure { opening = false; onError("Camera unavailable: ${it.message}") }
     }
 
     private fun startSession(cam: CameraDevice, out: Surface, onError: (String) -> Unit) {
@@ -103,7 +111,8 @@ class CameraFeed(context: Context) {
             session?.close(); session = null
             device?.close(); device = null
             surface?.release(); surface = null
-            thread.quitSafely()
+            if (!opening) thread.quitSafely() // else onOpened/onError closes the camera, then quits
+
         }
     }
 }
